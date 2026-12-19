@@ -54,6 +54,7 @@ jobs:
       - name: Install depot_tools
         run: |
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS_DIR"
+          DEPOT_TOOLS_UPDATE=1 "$DEPOT_TOOLS_DIR/ensure_bootstrap"
           echo "$DEPOT_TOOLS_DIR" >> "$GITHUB_PATH"
 
       - name: Checkout flutter/flutter
@@ -120,9 +121,9 @@ jobs:
       - name: Build libflutter_engine.so and gen_snapshot
         run: |
           cd "$FLUTTER_DIR/engine/src"
-          ninja -C "$OUT_DIR" flutter/shell/platform/embedder:flutter_engine
-          ninja -C "$OUT_DIR" flutter/third_party/dart/runtime/bin:gen_snapshot || true
-          ninja -C "$OUT_DIR" clang_x64/gen_snapshot || true
+          /usr/bin/ninja -C "$OUT_DIR" flutter/shell/platform/embedder:flutter_engine
+          /usr/bin/ninja -C "$OUT_DIR" flutter/third_party/dart/runtime/bin:gen_snapshot || true
+          /usr/bin/ninja -C "$OUT_DIR" clang_x64/gen_snapshot || true
           ls -lh "$OUT_DIR/libflutter_engine.so" "$OUT_DIR/icudtl.dat" "$OUT_DIR/flutter_embedder.h" || true
           find "$OUT_DIR" -maxdepth 2 -name "gen_snapshot" -ls
 
