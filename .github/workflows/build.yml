@@ -1,0 +1,183 @@
+name: Build Flutter Engine (linux-arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      flutter_ref:
+        description: "Flutter branch, tag, or commit SHA (e.g. master, beta, 3.50.3)"
+        required: true
+        default: "master"
+      runtime_mode:
+        description: "Engine runtime mode"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - profile
+          - debug
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      DEPOT_TOOLS_UPDATE: "0"
+      FLUTTER_DIR: /home/runner/flutter-src
+      DEPOT_TOOLS_DIR: /home/runner/depot_tools
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/local/lib/node_modules
+          sudo apt-get clean
+          df -h
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git curl unzip xz-utils python3 pkg-config ninja-build
+
+      - name: Install depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS_DIR"
+          echo "$DEPOT_TOOLS_DIR" >> "$GITHUB_PATH"
+
+      - name: Checkout flutter/flutter
+        env:
+          FLUTTER_REF: ${{ inputs.flutter_ref }}
+        run: |
+          mkdir -p "$FLUTTER_DIR"
+          git -C "$FLUTTER_DIR" init
+          git -C "$FLUTTER_DIR" remote add origin https://github.com/flutter/flutter.git
+          git -C "$FLUTTER_DIR" fetch --depth 1 origin "$FLUTTER_REF"
+          git -C "$FLUTTER_DIR" checkout FETCH_HEAD
+          FULL_SHA=$(git -C "$FLUTTER_DIR" rev-parse HEAD)
+          SHORT_SHA=$(git -C "$FLUTTER_DIR" rev-parse --short=12 HEAD)
+          echo "FLUTTER_SHA=$FULL_SHA" >> "$GITHUB_ENV"
+          echo "FLUTTER_SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "Checked out flutter/flutter @ $FULL_SHA"
+
+      - name: Configure .gclient and sync engine DEPS
+        run: |
+          cat > "$FLUTTER_DIR/.gclient" << 'EOF'
+          solutions = [
+            {
+              "custom_deps": {},
+              "deps_file": "DEPS",
+              "managed": False,
+              "name": ".",
+              "safesync_url": "",
+              "url": "https://github.com/flutter/flutter.git",
+              "custom_vars": {
+                "download_android_deps": False,
+                "download_windows_deps": False,
+                "download_fuchsia_deps": False,
+                "download_fuchsia_sdk": False,
+                "download_emsdk": False,
+                "download_esbuild": False,
+                "download_linux_deps": True,
+                "download_dart_sdk": True,
+              },
+            },
+          ]
+          EOF
+          cd "$FLUTTER_DIR"
+          gclient sync --no-history --shallow -D
+          df -h
+
+      - name: Configure GN for linux-arm64
+        env:
+          RUNTIME_MODE: ${{ inputs.runtime_mode }}
+        run: |
+          cd "$FLUTTER_DIR"
+          ./engine/src/flutter/tools/gn \
+            --target-os=linux \
+            --linux-cpu=arm64 \
+            --runtime-mode="$RUNTIME_MODE" \
+            --embedder-for-target \
+            --no-enable-unittests \
+            --no-build-embedder-examples \
+            --no-rbe \
+            --no-lto
+          OUT_DIR="$FLUTTER_DIR/engine/src/out/linux_${RUNTIME_MODE}_arm64"
+          test -d "$OUT_DIR"
+          echo "OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+
+      - name: Build libflutter_engine.so and gen_snapshot
+        run: |
+          cd "$FLUTTER_DIR/engine/src"
+          ninja -C "$OUT_DIR" flutter/shell/platform/embedder:flutter_engine
+          ninja -C "$OUT_DIR" flutter/third_party/dart/runtime/bin:gen_snapshot || true
+          ninja -C "$OUT_DIR" clang_x64/gen_snapshot || true
+          ls -lh "$OUT_DIR/libflutter_engine.so" "$OUT_DIR/icudtl.dat" "$OUT_DIR/flutter_embedder.h" || true
+          find "$OUT_DIR" -maxdepth 2 -name "gen_snapshot" -ls
+
+      - name: Package artifacts
+        env:
+          RUNTIME_MODE: ${{ inputs.runtime_mode }}
+          FLUTTER_REF: ${{ inputs.flutter_ref }}
+        run: |
+          STAGE="$RUNNER_TEMP/flutter-engine-linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}"
+          mkdir -p "$STAGE"
+          cp -L "$OUT_DIR/libflutter_engine.so" "$STAGE/"
+          if [ -f "$OUT_DIR/flutter_embedder.h" ]; then
+            cp -L "$OUT_DIR/flutter_embedder.h" "$STAGE/"
+          else
+            cp -L "$FLUTTER_DIR/engine/src/flutter/shell/platform/embedder/embedder.h" "$STAGE/flutter_embedder.h"
+          fi
+          cp -L "$OUT_DIR/icudtl.dat" "$STAGE/"
+          if [ -f "$OUT_DIR/gen_snapshot" ]; then
+            cp -L "$OUT_DIR/gen_snapshot" "$STAGE/gen_snapshot"
+          fi
+          if [ -f "$OUT_DIR/clang_x64/gen_snapshot" ]; then
+            mkdir -p "$STAGE/clang_x64"
+            cp -L "$OUT_DIR/clang_x64/gen_snapshot" "$STAGE/clang_x64/gen_snapshot"
+          fi
+          cat > "$STAGE/VERSION.txt" << EOF
+          ref=${FLUTTER_REF}
+          commit=${FLUTTER_SHA}
+          runtime_mode=${RUNTIME_MODE}
+          target=linux-arm64
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          ls -lh "$STAGE"
+          TARBALL="$RUNNER_TEMP/flutter-engine-linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}.tar.gz"
+          tar -C "$STAGE" -czf "$TARBALL" .
+          ls -lh "$TARBALL"
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-engine-linux-arm64-${{ inputs.runtime_mode }}-${{ env.FLUTTER_SHORT_SHA }}
+          path: ${{ env.TARBALL }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNTIME_MODE: ${{ inputs.runtime_mode }}
+          FLUTTER_REF: ${{ inputs.flutter_ref }}
+        run: |
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$TARBALL" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$TARBALL" -R "$GITHUB_REPOSITORY" \
+              --title "Flutter Engine linux-arm64 (${RUNTIME_MODE}) @ ${FLUTTER_SHORT_SHA}" \
+              --notes "Built from \`flutter/flutter\` ref \`${FLUTTER_REF}\` (\`${FLUTTER_SHA}\`). Contains \`libflutter_engine.so\`, \`flutter_embedder.h\`, \`icudtl.dat\`, and \`gen_snapshot\`."
+          fi
