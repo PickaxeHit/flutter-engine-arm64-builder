@@ -16,6 +16,16 @@ on:
           - release
           - profile
           - debug
+      apply_patches:
+        description: "Apply patches/*.patch from this repo before building"
+        required: false
+        default: true
+        type: boolean
+      tag_suffix:
+        description: "Optional suffix for release tag (e.g. -damage)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -30,6 +40,9 @@ jobs:
       DEPOT_TOOLS_DIR: /home/runner/depot_tools
 
     steps:
+      - name: Checkout builder repo (patches)
+        uses: actions/checkout@v4
+
       - name: Free disk space on runner
         run: |
           df -h
@@ -71,6 +84,18 @@ jobs:
           echo "FLUTTER_SHA=$FULL_SHA" >> "$GITHUB_ENV"
           echo "FLUTTER_SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
           echo "Checked out flutter/flutter @ $FULL_SHA"
+
+      - name: Apply local engine patches
+        if: ${{ inputs.apply_patches }}
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/patches" ]; then
+            for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+              [ -f "$p" ] || continue
+              echo "Applying patch: $(basename "$p")"
+              git -C "$FLUTTER_DIR" apply "$p"
+            done
+            git -C "$FLUTTER_DIR" status --short
+          fi
 
       - name: Configure .gclient and sync engine DEPS
         run: |
@@ -156,11 +181,12 @@ jobs:
           built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           EOF
           ls -lh "$STAGE"
-          TARBALL="$RUNNER_TEMP/flutter-engine-linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}.tar.gz"
+          SUFFIX="${{ inputs.tag_suffix }}"
+          TARBALL="$RUNNER_TEMP/flutter-engine-linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}${SUFFIX}.tar.gz"
           tar -C "$STAGE" -czf "$TARBALL" .
           ls -lh "$TARBALL"
           echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
-          echo "RELEASE_TAG=linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=linux-arm64-${RUNTIME_MODE}-${FLUTTER_SHORT_SHA}${SUFFIX}" >> "$GITHUB_ENV"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

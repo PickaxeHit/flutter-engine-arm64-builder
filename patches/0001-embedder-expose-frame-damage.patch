@@ -1,0 +1,130 @@
+diff --git a/engine/src/flutter/shell/common/rasterizer.cc b/engine/src/flutter/shell/common/rasterizer.cc
+index 1111111..2222222 100644
+--- a/engine/src/flutter/shell/common/rasterizer.cc
++++ b/engine/src/flutter/shell/common/rasterizer.cc
+@@ -827,7 +827,14 @@ DrawSurfaceStatus Rasterizer::DrawToSurfaceUnsafe(
+         damage->SetClipAlignment(
+             frame->framebuffer_info().horizontal_clip_alignment,
+             frame->framebuffer_info().vertical_clip_alignment);
+       }
++    } else if (external_view_embedder_ &&
++               (!raster_thread_merger_ || raster_thread_merger_->IsMerged())) {
++      // Compute inter-frame damage for embedder presentation hints (e.g.
++      // VK_KHR_incremental_present) while keeping full-frame repaint safe.
++      damage = std::make_unique<FrameDamage>();
++      damage->SetPreviousLayerTree(GetLastLayerTree(view_id));
++      damage->AddAdditionalDamage(DlIRect::MakeSize(layer_tree.frame_size()));
+     }
+ 
+     bool ignore_raster_cache = true;
+diff --git a/engine/src/flutter/shell/platform/embedder/embedder.h b/engine/src/flutter/shell/platform/embedder/embedder.h
+index 1111111..2222222 100644
+--- a/engine/src/flutter/shell/platform/embedder/embedder.h
++++ b/engine/src/flutter/shell/platform/embedder/embedder.h
+@@ -2312,6 +2312,11 @@ typedef struct {
+   /// outside of this area are transparent and the embedder may choose not
+   /// to render them. Coordinates are in physical pixels.
+   FlutterRegion* paint_region;
++
++  /// The inter-frame dirty region that changed since the previous frame, in
++  /// physical pixels. May be NULL if unavailable. Check struct_size before
++  /// accessing.
++  FlutterRegion* frame_damage;
+ } FlutterBackingStorePresentInfo;
+ 
+ typedef struct {
+diff --git a/engine/src/flutter/shell/platform/embedder/embedder_external_view_embedder.cc b/engine/src/flutter/shell/platform/embedder/embedder_external_view_embedder.cc
+index 1111111..2222222 100644
+--- a/engine/src/flutter/shell/platform/embedder/embedder_external_view_embedder.cc
++++ b/engine/src/flutter/shell/platform/embedder/embedder_external_view_embedder.cc
+@@ -620,7 +620,8 @@ void EmbedderExternalViewEmbedder::SubmitFlutterView(
+     // @warning: Embedder may trample on our OpenGL context here.
+     EmbedderLayers presented_layers(
+         pending_frame_size_, pending_device_pixel_ratio_,
+-        pending_surface_transformation_, presentation_time);
++        pending_surface_transformation_, presentation_time,
++        frame->submit_info().frame_damage);
+ 
+     builder.PushLayers(presented_layers);
+ 
+diff --git a/engine/src/flutter/shell/platform/embedder/embedder_layers.cc b/engine/src/flutter/shell/platform/embedder/embedder_layers.cc
+index 1111111..2222222 100644
+--- a/engine/src/flutter/shell/platform/embedder/embedder_layers.cc
++++ b/engine/src/flutter/shell/platform/embedder/embedder_layers.cc
+@@ -11,11 +11,13 @@ namespace flutter {
+ EmbedderLayers::EmbedderLayers(DlISize frame_size,
+                                double device_pixel_ratio,
+                                DlMatrix root_surface_transformation,
+-                               uint64_t presentation_time)
++                               uint64_t presentation_time,
++                               std::optional<DlIRect> frame_damage)
+     : frame_size_(frame_size),
+       device_pixel_ratio_(device_pixel_ratio),
+       root_surface_transformation_(root_surface_transformation),
+-      presentation_time_(presentation_time) {}
++      presentation_time_(presentation_time),
++      frame_damage_(frame_damage) {}
+ 
+ EmbedderLayers::~EmbedderLayers() = default;
+ 
+@@ -61,6 +63,30 @@ void EmbedderLayers::PushBackingStoreLayer(
+   auto present_info = std::make_unique<FlutterBackingStorePresentInfo>();
+   present_info->struct_size = sizeof(FlutterBackingStorePresentInfo);
+   present_info->paint_region = paint_region.get();
++  if (frame_damage_.has_value()) {
++    auto damage_rects = std::make_unique<std::vector<FlutterRect>>();
++    if (!frame_damage_->IsEmpty()) {
++      auto transformed_damage =
++          DlRect::Make(frame_damage_.value())
++              .TransformAndClipBounds(root_surface_transformation_);
++      damage_rects->push_back(FlutterRect{
++          .left = transformed_damage.GetLeft(),
++          .top = transformed_damage.GetTop(),
++          .right = transformed_damage.GetRight(),
++          .bottom = transformed_damage.GetBottom(),
++      });
++    }
++    auto damage_region = std::make_unique<FlutterRegion>();
++    damage_region->struct_size = sizeof(FlutterRegion);
++    damage_region->rects =
++        damage_rects->empty() ? nullptr : damage_rects->data();
++    damage_region->rects_count = damage_rects->size();
++    rects_referenced_.push_back(std::move(damage_rects));
++    present_info->frame_damage = damage_region.get();
++    regions_referenced_.push_back(std::move(damage_region));
++  } else {
++    present_info->frame_damage = nullptr;
++  }
+   regions_referenced_.push_back(std::move(paint_region));
+   layer.backing_store_present_info = present_info.get();
+   layer.presentation_time = presentation_time_;
+diff --git a/engine/src/flutter/shell/platform/embedder/embedder_layers.h b/engine/src/flutter/shell/platform/embedder/embedder_layers.h
+index 1111111..2222222 100644
+--- a/engine/src/flutter/shell/platform/embedder/embedder_layers.h
++++ b/engine/src/flutter/shell/platform/embedder/embedder_layers.h
+@@ -6,6 +6,7 @@
+ #define FLUTTER_SHELL_PLATFORM_EMBEDDER_EMBEDDER_LAYERS_H_
+ 
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include "flutter/flow/embedded_views.h"
+@@ -18,7 +19,8 @@ class EmbedderLayers {
+   EmbedderLayers(DlISize frame_size,
+                  double device_pixel_ratio,
+                  DlMatrix root_surface_transformation,
+-                 uint64_t presentation_time);
++                 uint64_t presentation_time,
++                 std::optional<DlIRect> frame_damage = std::nullopt);
+ 
+   ~EmbedderLayers();
+ 
+@@ -47,6 +49,7 @@ class EmbedderLayers {
+   std::vector<std::unique_ptr<std::vector<FlutterRect>>> rects_referenced_;
+   std::vector<FlutterLayer> presented_layers_;
+   uint64_t presentation_time_;
++  std::optional<DlIRect> frame_damage_;
+ 
+   FML_DISALLOW_COPY_AND_ASSIGN(EmbedderLayers);
+ };
